@@ -1,4 +1,7 @@
 import axios from 'axios';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import OpenAI from 'openai';
 import { v4 as uuidv4 } from 'uuid';
 import { EntityStatus, OpportunityType } from '@prisma/client';
@@ -209,6 +212,34 @@ export async function ensureAubenTables(): Promise<void> {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
       `);
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS auben_users (
+          id TEXT PRIMARY KEY,
+          telephone TEXT UNIQUE NOT NULL,
+          nom_complet TEXT NOT NULL,
+          filiere TEXT NOT NULL,
+          classe TEXT NOT NULL,
+          campus TEXT NOT NULL DEFAULT 'bobo',
+          role TEXT NOT NULL DEFAULT 'etudiant',
+          avatar_url TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS auben_otp_codes (
+          telephone TEXT PRIMARY KEY,
+          code_hash TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS auben_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
     })().catch((err) => {
       tablesReadyPromise = null;
       throw err;
@@ -361,15 +392,18 @@ function extractKnowledgeChunks(
 }
 
 /**
- * Envoie un message WhatsApp via Evolution API (System avec bascule UAUBEN_SCHOOLL).
+ * Envoie un message WhatsApp via Evolution API avec routage intelligent pour éviter l'auto-envoi de System.
  */
 async function sendWhatsAppNotification(phone: string, text: string): Promise<boolean> {
   const evolutionUrl = process.env.EVOLUTION_API_URL || 'http://localhost:8080';
   const apiKey = process.env.EVOLUTION_API_KEY || '';
   const clean = phone.replace(/[^0-9]/g, '');
   const formatted = clean.startsWith('226') ? clean : `226${clean}`;
+  const instances = formatted.endsWith('56636039')
+    ? ['UAUBEN_SCHOOLL', 'System']
+    : ['System', 'UAUBEN_SCHOOLL'];
 
-  for (const inst of ['System', 'UAUBEN_SCHOOLL']) {
+  for (const inst of instances) {
     try {
       const res = await axios.post(
         `${evolutionUrl}/message/sendText/${inst}`,
@@ -1204,7 +1238,7 @@ export async function getAubenFeedSyncData() {
   await ensureAubenTables();
   const now = new Date();
 
-  const [weeklyRows, communityRows, answerRows, opportunities, annonces] =
+  const [weeklyRows, communityRows, answerRows, opportunities, annonces, metaRows] =
     await Promise.all([
       prisma.$queryRaw<Array<any>>`
         SELECT * FROM auben_weekly_posts
@@ -1238,6 +1272,9 @@ export async function getAubenFeedSyncData() {
         orderBy: { createdAt: 'desc' },
         take: 10,
       }),
+      prisma.$queryRaw<Array<any>>`
+        SELECT value FROM auben_meta WHERE key = 'seeded_posts_v1' LIMIT 1
+      `,
     ]);
 
   const answersByPostId: Record<string, any> = {};
@@ -1397,7 +1434,289 @@ export async function getAubenFeedSyncData() {
       };
     }),
     answersByPostId,
+    isSeeded: metaRows.length > 0,
   };
+}
+
+const AUBEN_UPLOADS_DIR = path.join(__dirname, '../../uploads/auben-annales');
+
+export function normalizeBurkinaPhone(raw: string): string {
+  const clean = (raw || '').replace(/[^0-9]/g, '');
+  if (!clean) return '';
+  return clean.startsWith('226') ? clean : `226${clean}`;
+}
+
+function hashOtpCode(normalizedPhone: string, otpCode: string): string {
+  const secret =
+    process.env.AUBEN_BRIDGE_SECRET || process.env.CRON_SECRET || 'auben-otp-secret';
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${normalizedPhone}:${otpCode}`)
+    .digest('hex');
+}
+
+export async function storeAubenOtp(telephone: string, otpCode: string): Promise<void> {
+  await ensureAubenTables();
+  const normalized = normalizeBurkinaPhone(telephone);
+  const hash = hashOtpCode(normalized, otpCode);
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+  await prisma.$executeRaw`
+    INSERT INTO auben_otp_codes (telephone, code_hash, expires_at, attempts, created_at)
+    VALUES (${normalized}, ${hash}, ${expiresAt}, 0, NOW())
+    ON CONFLICT (telephone) DO UPDATE SET
+      code_hash = EXCLUDED.code_hash,
+      expires_at = EXCLUDED.expires_at,
+      attempts = 0,
+      created_at = NOW();
+  `;
+}
+
+export async function verifyAubenOtpAndUpsertUser(params: {
+  telephone: string;
+  otpCode: string;
+  nomComplet?: string;
+  filiere?: string;
+  classe?: string;
+}): Promise<{ ok: boolean; error?: string; user?: any }> {
+  await ensureAubenTables();
+  const normalized = normalizeBurkinaPhone(params.telephone);
+  const code = (params.otpCode || '').trim();
+  if (!normalized || !code) {
+    return { ok: false, error: 'Numéro et code OTP requis.' };
+  }
+
+  const rows = await prisma.$queryRaw<Array<any>>`
+    SELECT * FROM auben_otp_codes WHERE telephone = ${normalized} LIMIT 1
+  `;
+  if (rows.length === 0) {
+    return { ok: false, error: 'Aucun code OTP actif pour ce numéro. Veuillez en demander un nouveau.' };
+  }
+
+  const otpRow = rows[0];
+  if (new Date(otpRow.expires_at).getTime() < Date.now()) {
+    await prisma.$executeRaw`DELETE FROM auben_otp_codes WHERE telephone = ${normalized}`;
+    return { ok: false, error: 'Code OTP expiré. Veuillez en demander un nouveau.' };
+  }
+
+  if (Number(otpRow.attempts || 0) >= 5) {
+    return { ok: false, error: 'Trop de tentatives invalides. Veuillez demander un nouveau code.' };
+  }
+
+  const expectedHash = hashOtpCode(normalized, code);
+  const actualBuf = Buffer.from(String(otpRow.code_hash), 'hex');
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  const isMatch =
+    actualBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(actualBuf, expectedBuf);
+
+  if (!isMatch) {
+    await prisma.$executeRaw`
+      UPDATE auben_otp_codes SET attempts = attempts + 1 WHERE telephone = ${normalized}
+    `;
+    return { ok: false, error: 'Code OTP incorrect.' };
+  }
+
+  await prisma.$executeRaw`DELETE FROM auben_otp_codes WHERE telephone = ${normalized}`;
+
+  const isSuperAdmin = normalized.endsWith('56636039');
+  const suffix8 = normalized.slice(-8);
+  const existingUsers = await prisma.$queryRaw<Array<any>>`
+    SELECT * FROM auben_users
+    WHERE RIGHT(regexp_replace(telephone, '[^0-9]', '', 'g'), 8) = ${suffix8}
+    LIMIT 1
+  `;
+  const existing = existingUsers[0];
+  const assignedRole = isSuperAdmin
+    ? 'admin'
+    : existing?.role || 'etudiant';
+  const userId =
+    existing?.id ||
+    (isSuperAdmin ? 'user-superadmin-56636039' : `user-${normalized}`);
+  const formattedDisplayPhone =
+    existing?.telephone || `+226 ${suffix8}`;
+  const fullName = isSuperAdmin
+    ? params.nomComplet?.trim() || existing?.nom_complet || 'Kassamba Souleymane (Superadmin)'
+    : params.nomComplet?.trim() || existing?.nom_complet || `Étudiant ${suffix8}`;
+  const filiere = isSuperAdmin
+    ? 'Administration Centrale & Informatique'
+    : params.filiere?.trim() || existing?.filiere || 'Génie Logiciel';
+  const classe = isSuperAdmin
+    ? 'Superadministrateur'
+    : params.classe?.trim() || existing?.classe || 'Licence 3';
+
+  await prisma.$executeRaw`
+    INSERT INTO auben_users (id, telephone, nom_complet, filiere, classe, campus, role, avatar_url)
+    VALUES (${userId}, ${formattedDisplayPhone}, ${fullName}, ${filiere}, ${classe}, 'bobo', ${assignedRole}, ${isSuperAdmin ? '/avatars/auben.png' : existing?.avatar_url || null})
+    ON CONFLICT (id) DO UPDATE SET
+      nom_complet = EXCLUDED.nom_complet,
+      filiere = EXCLUDED.filiere,
+      classe = EXCLUDED.classe,
+      role = ${assignedRole};
+  `;
+
+  const savedRows = await prisma.$queryRaw<Array<any>>`
+    SELECT * FROM auben_users WHERE id = ${userId} LIMIT 1
+  `;
+  return { ok: true, user: formatUserRow(savedRows[0]) };
+}
+
+function formatUserRow(u: any) {
+  return {
+    id: u.id,
+    telephone: u.telephone,
+    nom_complet: u.nom_complet,
+    filiere: u.filiere,
+    classe: u.classe,
+    campus: u.campus === 'ouaga' ? 'ouaga' : 'bobo',
+    role: u.role,
+    avatar_url: u.avatar_url || undefined,
+    created_at: new Date(u.created_at).toISOString(),
+  };
+}
+
+export async function seedInitialAubenData(params: {
+  users?: any[];
+  posts?: any[];
+}) {
+  await ensureAubenTables();
+
+  if (Array.isArray(params.users)) {
+    const seededUsersMeta = await prisma.$queryRaw<Array<any>>`
+      SELECT value FROM auben_meta WHERE key = 'seeded_users_v1' LIMIT 1
+    `;
+    if (seededUsersMeta.length === 0) {
+      for (const u of params.users) {
+        if (!u?.id || !u?.telephone) continue;
+        await prisma.$executeRaw`
+          INSERT INTO auben_users (id, telephone, nom_complet, filiere, classe, campus, role, avatar_url)
+          VALUES (${u.id}, ${u.telephone}, ${u.nom_complet}, ${u.filiere}, ${u.classe}, ${u.campus || 'bobo'}, ${u.role || 'etudiant'}, ${u.avatar_url || null})
+          ON CONFLICT (id) DO NOTHING;
+        `;
+      }
+      await prisma.$executeRaw`
+        INSERT INTO auben_meta (key, value) VALUES ('seeded_users_v1', '1') ON CONFLICT (key) DO NOTHING;
+      `;
+    }
+  }
+
+  if (Array.isArray(params.posts)) {
+    const seededPostsMeta = await prisma.$queryRaw<Array<any>>`
+      SELECT value FROM auben_meta WHERE key = 'seeded_posts_v1' LIMIT 1
+    `;
+    if (seededPostsMeta.length === 0) {
+      for (const p of params.posts) {
+        if (!p?.id || !p?.titre) continue;
+        await prisma.$executeRaw`
+          INSERT INTO auben_community_posts (
+            id, user_id, author, tag, titre, contenu, file_url, file_type, file_name, file_size, metadata, is_pinned, upvotes_count, comments_count
+          ) VALUES (
+            ${p.id},
+            ${p.user_id},
+            ${JSON.stringify(p.author || {})}::jsonb,
+            ${p.tag},
+            ${p.titre},
+            ${p.contenu},
+            ${p.file_url || null},
+            ${p.file_type || null},
+            ${p.file_name || null},
+            ${p.file_size || null},
+            ${JSON.stringify(p.metadata || {})}::jsonb,
+            ${Boolean(p.is_pinned)},
+            ${Number(p.upvotes_count || 1)},
+            ${Number(p.comments_count || 0)}
+          ) ON CONFLICT (id) DO NOTHING;
+        `;
+        if (p.official_answer?.contenu) {
+          await prisma.$executeRaw`
+            INSERT INTO auben_assistant_answers (id, post_id, question, answer, confidence, source_doc)
+            VALUES (
+              ${p.official_answer.id || `ans-${p.id}`},
+              ${p.id},
+              ${p.contenu},
+              ${p.official_answer.contenu},
+              ${Number(p.official_answer.confidence || 95)},
+              ${p.official_answer.source_doc || 'Administration U-AUBEN'}
+            ) ON CONFLICT (post_id) DO NOTHING;
+          `;
+        }
+      }
+      await prisma.$executeRaw`
+        INSERT INTO auben_meta (key, value) VALUES ('seeded_posts_v1', '1') ON CONFLICT (key) DO NOTHING;
+      `;
+    }
+  }
+}
+
+export async function listAubenUsers() {
+  await ensureAubenTables();
+  const rows = await prisma.$queryRaw<Array<any>>`
+    SELECT * FROM auben_users
+    ORDER BY
+      CASE role WHEN 'admin' THEN 1 WHEN 'bge' THEN 2 WHEN 'bot' THEN 3 ELSE 4 END,
+      created_at DESC
+    LIMIT 200
+  `;
+  return rows.map(formatUserRow);
+}
+
+export async function getAubenUserById(userId: string) {
+  await ensureAubenTables();
+  const rows = await prisma.$queryRaw<Array<any>>`
+    SELECT * FROM auben_users WHERE id = ${userId} LIMIT 1
+  `;
+  return rows[0] ? formatUserRow(rows[0]) : null;
+}
+
+export async function updateAubenUserRole(
+  userId: string,
+  newRole: 'etudiant' | 'bge' | 'admin'
+) {
+  await ensureAubenTables();
+  await prisma.$executeRaw`
+    UPDATE auben_users SET role = ${newRole} WHERE id = ${userId}
+  `;
+  const updated = await getAubenUserById(userId);
+  if (updated) {
+    await prisma.$executeRaw`
+      UPDATE auben_community_posts
+      SET author = ${JSON.stringify(updated)}::jsonb
+      WHERE user_id = ${userId}
+    `;
+  }
+  return updated;
+}
+
+export function saveAubenMediaBuffer(params: {
+  buffer: Buffer;
+  mimeType: string;
+  originalName?: string;
+}): { filename: string; sizeKb: number } {
+  if (!fs.existsSync(AUBEN_UPLOADS_DIR)) {
+    fs.mkdirSync(AUBEN_UPLOADS_DIR, { recursive: true });
+  }
+  const extMap: Record<string, string> = {
+    'image/webp': '.webp',
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'application/pdf': '.pdf',
+  };
+  const ext = extMap[params.mimeType] || '.bin';
+  const filename = `auben-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+  const target = path.join(AUBEN_UPLOADS_DIR, filename);
+  fs.writeFileSync(target, params.buffer);
+  return {
+    filename,
+    sizeKb: Math.max(1, Math.round(params.buffer.length / 1024)),
+  };
+}
+
+export function resolveAubenMediaPath(filename: string): string | null {
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
+  const full = path.join(AUBEN_UPLOADS_DIR, filename);
+  if (!full.startsWith(AUBEN_UPLOADS_DIR) || !fs.existsSync(full)) {
+    return null;
+  }
+  return full;
 }
 
 export async function getAubenBridgeStatus() {
