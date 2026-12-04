@@ -2,8 +2,10 @@ import { Router, Request, Response } from 'express';
 import prisma from '../config/prisma';
 import { sendMessageToDify } from '../services/difyService';
 import { processRAGQuery } from '../services/aiService';
+import { formatWhatsAppMessage } from '../lib/whatsappFormatter';
 import { messageQueue } from '../queues/messageQueue';
 import SystemMessagesService from '../services/systemMessagesService';
+import { handleWhatsAppApprovalCommand } from '../services/aubenConnectService';
 import {
   posthogNode,
   trackMessageSent,
@@ -28,6 +30,9 @@ interface EvolutionWebhookPayload {
   data: {
     key: {
       remoteJid: string;
+      remoteJidAlt?: string;
+      addressingMode?: string;
+      participant?: string;
       fromMe: boolean;
       id: string;
     };
@@ -191,15 +196,38 @@ router.post('/evolution', async (req: Request, res: Response) => {
     
     const typedPayload: EvolutionWebhookPayload = payload;
 
-    // Gestion des messages de groupe et individuels
-    const remoteJid = payload.data.key.remoteJid;
+    // Gestion des messages de groupe et individuels (supporte @lid et remoteJidAlt)
+    const remoteJid = payload.data?.key?.remoteJid || '';
+    if (!remoteJid) {
+      return res.status(200).json({ success: true, message: 'Message sans remoteJid ignoré' });
+    }
     const isGroup = remoteJid.endsWith('@g.us');
+    const remoteJidAlt = payload.data?.key?.remoteJidAlt;
+    const effectiveRemoteJid =
+      !isGroup && remoteJid.endsWith('@lid') && remoteJidAlt?.endsWith('@s.whatsapp.net')
+        ? remoteJidAlt
+        : remoteJid;
     const instanceName = payload.instance;
-    const senderPhone = remoteJid.replace('@s.whatsapp.net', '').replace('@g.us', '');
+    const senderPhone = effectiveRemoteJid
+      .replace('@s.whatsapp.net', '')
+      .replace('@g.us', '')
+      .replace('@lid', '');
     
-    // Extraction du texte du message (supporte plusieurs types pour Evolution API v2)
-    const message = payload.data?.message;
-    console.log(`[Webhook] Debug Message Structure:`, JSON.stringify(message, null, 2));
+    // Extraction du texte du message (déballe éphémères / vue unique pour Evolution API v2)
+    const rawMessage = payload.data?.message;
+    console.log(`[Webhook] Debug Message Structure:`, JSON.stringify(rawMessage, null, 2));
+
+    let message = rawMessage;
+    for (let depth = 0; depth < 5 && message && typeof message === 'object'; depth++) {
+      const inner =
+        message.ephemeralMessage?.message ||
+        message.viewOnceMessage?.message ||
+        message.viewOnceMessageV2?.message ||
+        message.viewOnceMessageV2Extension?.message ||
+        message.documentWithCaptionMessage?.message;
+      if (!inner) break;
+      message = inner;
+    }
 
     const messageText = message?.conversation || 
                         message?.extendedTextMessage?.text || 
@@ -215,6 +243,26 @@ router.post('/evolution', async (req: Request, res: Response) => {
     if (!messageText) {
       console.log(`[Webhook] Message vide, ignoré`);
       return res.status(200).json({ success: true, message: 'Message vide ignoré' });
+    }
+
+    // Intercepter les commandes WhatsApp de validation 1-clic AubenConnect (OK AUBEN-XXXX / NON AUBEN-XXXX)
+    if (!payload.data?.key?.fromMe && !isGroup) {
+      try {
+        const approvalResult = await handleWhatsAppApprovalCommand(senderPhone, messageText);
+        if (approvalResult.handled) {
+          if (approvalResult.reply) {
+            await messageQueue.add('send-message', {
+              instanceName,
+              recipientPhone: effectiveRemoteJid,
+              message: approvalResult.reply,
+              userId: 'system-auben-approval',
+            });
+          }
+          return res.status(200).json({ success: true, message: 'Commande validation AubenConnect traitée' });
+        }
+      } catch (approvalErr) {
+        console.error('[Webhook] Erreur validation 1-clic AubenConnect:', approvalErr);
+      }
     }
 
     const instance = await prisma.instance.findFirst({
@@ -475,7 +523,7 @@ router.post('/evolution', async (req: Request, res: Response) => {
             difyApiKey,
             messageText
           );
-          aiResponse = difyResponse.answer;
+          aiResponse = formatWhatsAppMessage(difyResponse.answer);
           // Note: On ne peut pas facilement avoir un score de confiance de Dify ici
           if (isGroup && !isMentioned) shouldTrigger = false; 
         } else {
@@ -510,7 +558,7 @@ RÈGLES CRUCIALES POUR LES GROUPES :
 	      if (instanceName === 'UAUBEN_SCHOOLL') {
 	        try {
 	          const { buildAdminContextForLLM } = await import('../services/adminContextService');
-	          adminContextBlock = await buildAdminContextForLLM();
+	          adminContextBlock = await buildAdminContextForLLM(messageText, conversationHistory);
 	          if (adminContextBlock) {
 	            console.log(`[Webhook] 🏛️ Contexte institutionnel UAUBEN chargé (${adminContextBlock.length} car.)`);
 	          }
@@ -634,7 +682,7 @@ RÈGLES CRUCIALES POUR LES GROUPES :
         // Envoyer la réponse via la queue
         await messageQueue.add('send-message', {
           instanceName,
-          recipientPhone: remoteJid, // Utiliser remoteJid complet (avec @g.us ou @s.whatsapp.net)
+          recipientPhone: effectiveRemoteJid, // JID complet (@g.us, @s.whatsapp.net ou @lid)
           message: aiResponse,
           userId: instance.userId,
         });

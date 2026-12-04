@@ -20,7 +20,10 @@ import adminRoutes from './routes/adminRoutes';
 import adminAuthRoutes from './routes/adminAuthRoutes';
 import adminAgentRoutes from './routes/adminAgentRoutes';
 import adminGeminiRoutes from './routes/adminGeminiRoutes';
+import scheduleRoutes from './routes/scheduleRoutes';
+import opportunityRoutes from './routes/opportunityRoutes';
 import bgeRoutes from './routes/bgeRoutes';
+import aubenConnectRoutes from './routes/aubenConnectRoutes';
 import cronRoutes from './routes/cronRoutes';
 import statusRoutes from './routes/statusRoutes';
 import groupRoutes from './routes/groupRoutes';
@@ -29,6 +32,8 @@ import './workers/campaignWorker';
 import './workers/subscriptionWorker';
 import './workers/statusWorker';
 import { restoreActiveInstances, startInstanceSync } from './services/instanceRestoreService';
+import { startOpportunityAutoSync } from './services/opportunityCollectorService';
+import { startAubenWeeklyAutoPoster } from './services/aubenConnectService';
 
 dotenv.config();
 
@@ -38,6 +43,9 @@ const PORT = process.env.PORT || 3001;
 const allowedOrigins = [
   'https://neochat.pro',
   'https://www.neochat.pro',
+  'https://aubenconnect.neocodex.dev',
+  'https://auben.neocodex.dev',
+  'https://auben-connect.vercel.app',
   'http://localhost:3000',
   'http://localhost:3001',
 ];
@@ -85,8 +93,13 @@ app.use('/api/admin/auth', adminAuthRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/admin', adminAgentRoutes);
 app.use('/api/admin', adminGeminiRoutes);
+app.use('/api/admin/schedules', scheduleRoutes);
+app.use('/api/schedules', scheduleRoutes);
+app.use('/api/admin/opportunities', opportunityRoutes);
+app.use('/api/opportunities', opportunityRoutes);
 app.use('/api/admin/bge', bgeRoutes);
 app.use('/api/bge', bgeRoutes);
+app.use('/api/auben-connect', aubenConnectRoutes);
 app.use('/api/cron', cronRoutes);
 app.use('/api/status', statusRoutes);
 app.use('/api/groups', groupRoutes);
@@ -108,4 +121,10 @@ app.listen(PORT, async () => {
   
   // Démarrer la synchronisation périodique
   startInstanceSync();
+
+  // Démarrer la collecte automatique multi-sources d'opportunités UAUBEN
+  startOpportunityAutoSync();
+
+  // Démarrer le scheduler hebdomadaire Lundi -> Vendredi d'AubenConnect
+  startAubenWeeklyAutoPoster();
 });

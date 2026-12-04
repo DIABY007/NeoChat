@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import { searchKnowledge, generateEmbedding } from './knowledgeService';
+import { formatWhatsAppMessage } from '../lib/whatsappFormatter';
 
 const API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.OPENROUTER_API_KEY;
 const isGemini = !!(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
@@ -81,6 +82,7 @@ RÈGLES IMPORTANTES :
 3. Si une information n'est PAS dans le contexte, dis poliment que tu n'as pas l'information pour le moment, mais précise bien qu'un administrateur a été notifié et reviendra vers lui très rapidement.
 4. Ne jamais inventer ou déduire des informations qui ne sont pas explicitement dans le contexte.
 5. Sois concis, clair et professionnel.
+6. FORMATAGE WHATSAPP STRICT : Tu écris pour WhatsApp, JAMAIS en Markdown standard. N'utilise JAMAIS de double astérisque (**texte**), de triple astérisque (***texte***), de titres (#, ##, ###) ni de liens [texte](url). Pour mettre en gras sur WhatsApp, utilise un SEUL astérisque collé au texte (*texte*) et utilise "•" ou "-" pour les listes (jamais "* ").
 
 CONTEXTE :
 ${context || 'Aucun contexte disponible.'}
@@ -105,7 +107,8 @@ Réponds maintenant à la question de l'utilisateur en utilisant uniquement le c
       max_tokens: 500,
     });
 
-    const answer = response.choices[0]?.message?.content || 'Désolé, je n\'ai pas pu générer une réponse.';
+    const rawAnswer = response.choices[0]?.message?.content || 'Désolé, je n\'ai pas pu générer une réponse.';
+    const answer = formatWhatsAppMessage(rawAnswer);
 
     console.log(`[AI Service] Réponse générée: ${answer.substring(0, 100)}...`);
 

@@ -288,6 +288,14 @@ enum AdminRole {
   BGE
 }
 
+enum OpportunityType {
+  STAGE
+  EMPLOI
+  ALTERNANCE
+  CONCOURS
+  BOURSE
+}
+
 model AdminUser {
   id          String       @id @default(uuid())
   phoneNumber String       @unique @map("phone_number")
@@ -300,11 +308,34 @@ model AdminUser {
   updatedAt   DateTime     @updatedAt
 
   annonces     AnnonceExpress[]
+  schedules    Schedule[]
 
   @@map("admin_users")
   @@index([phoneNumber])
   @@index([status])
   @@index([otpCode])
+}
+
+model Schedule {
+  id          String       @id @default(uuid())
+  title       String?
+  filiere     String       @db.VarChar(100)
+  niveau      String       @db.VarChar(50)
+  content     String       @db.Text
+  rawSummary  String?      @map("raw_summary") @db.Text
+  fileUrl     String?      @map("file_url")
+  expiresAt   DateTime     @map("expires_at")
+  status      EntityStatus @default(ACTIVE)
+  createdBy   String       @map("created_by")
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt @default(now())
+
+  createdByAdmin AdminUser @relation(fields: [createdBy], references: [id])
+
+  @@map("schedules")
+  @@index([filiere, niveau])
+  @@index([status])
+  @@index([expiresAt])
 }
 
 model AnnonceExpress {
@@ -323,6 +354,34 @@ model AnnonceExpress {
 
   @@map("annonces_express")
   @@index([createdBy])
+  @@index([status])
+  @@index([expiresAt])
+}
+
+model Opportunity {
+  id              String          @id @default(uuid())
+  title           String          @db.VarChar(200)
+  company         String          @db.VarChar(150)
+  filiere         String          @db.VarChar(100)
+  departement     String?         @db.VarChar(100)
+  niveau          String?         @db.VarChar(50)
+  city            String          @default("Ouagadougou") @db.VarChar(100)
+  type            OpportunityType @default(STAGE)
+  description     String          @db.Text
+  requirements    String?         @db.Text
+  howToApply      String          @db.Text
+  sourceUrl       String?         @map("source_url")
+  sourcePlatform  String          @default("AUTRE") @map("source_platform")
+  deadline        DateTime?
+  expiresAt       DateTime        @map("expires_at")
+  status          EntityStatus    @default(ACTIVE)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt @default(now())
+
+  @@map("opportunities")
+  @@index([filiere])
+  @@index([departement])
+  @@index([city])
   @@index([status])
   @@index([expiresAt])
 }

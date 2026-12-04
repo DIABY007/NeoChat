@@ -1,6 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 import OpenAI from 'openai';
+import { syncInstancesWithEvolution } from '../services/instanceRestoreService';
+import { syncAllOpportunities, OpportunitySourceId } from '../services/opportunityCollectorService';
+import { generateWeeklyAutoPost } from '../services/aubenConnectService';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -68,50 +71,8 @@ router.post('/check-subscriptions', async (req: Request, res: Response) => {
 router.post('/sync-instances', async (req: Request, res: Response) => {
   try {
     console.log('[Cron] Synchronisation des instances...');
-    
-    const instances = await prisma.instance.findMany({
-      where: {
-        status: {
-          in: ['CONNECTED', 'CONNECTING'],
-        },
-      },
-    });
 
-    let syncedCount = 0;
-    for (const instance of instances) {
-      try {
-        const response = await fetch(
-          `${process.env.EVOLUTION_API_URL}/instance/connectionState/${instance.instanceName}`,
-          {
-            headers: {
-              apikey: process.env.EVOLUTION_API_KEY || '',
-            },
-          }
-        );
-
-        if (response.ok) {
-          const data: any = await response.json();
-          const evolutionState = data.instance?.state || 'close';
-
-          let newStatus: 'CONNECTED' | 'CONNECTING' | 'DISCONNECTED' = 'DISCONNECTED';
-          if (evolutionState === 'open') {
-            newStatus = 'CONNECTED';
-          } else if (evolutionState === 'connecting') {
-            newStatus = 'CONNECTING';
-          }
-
-          if (instance.status !== newStatus) {
-            await prisma.instance.update({
-              where: { id: instance.id },
-              data: { status: newStatus },
-            });
-            syncedCount++;
-          }
-        }
-      } catch (error) {
-        console.error(`[Cron] Erreur sync instance ${instance.instanceName}:`, error);
-      }
-    }
+    const syncedCount = await syncInstancesWithEvolution('[Cron]');
 
     console.log(`[Cron] ${syncedCount} instance(s) synchronisée(s)`);
     
@@ -538,6 +499,52 @@ router.post('/one-shot-users', async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('[Cron] Erreur analyse one-shot:', error);
     res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * POST /api/cron/sync-opportunities
+ * Lance la collecte automatique multi-sources (EmploisBurkina.bf, EmploiBurkina.com, OFA, Remotive, LeFaso, etc.)
+ * Protégé par CRON_SECRET.
+ */
+router.post('/sync-opportunities', async (req: Request, res: Response) => {
+  try {
+    console.log('[Cron] 💼 Synchronisation automatique des opportunités...');
+    const { sources, maxPerSource } = req.body || {};
+    const report = await syncAllOpportunities({
+      sources: Array.isArray(sources) ? (sources as OpportunitySourceId[]) : undefined,
+      maxPerSource: typeof maxPerSource === 'number' ? maxPerSource : 5,
+    });
+
+    res.json({
+      success: true,
+      message: `${report.totalCreated} opportunité(s) ajoutée(s), ${report.totalDuplicates} doublon(s) ignoré(s)`,
+      data: report,
+    });
+  } catch (error: any) {
+    console.error('[Cron] Erreur sync opportunités:', error);
+    const status = error.message?.includes('déjà en cours') ? 409 : 500;
+    res.status(status).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * POST /api/cron/auben-weekly-post
+ * Déclenche le post automatique du jour ouvré (Lun-Ven) pour AubenConnect.
+ */
+router.post('/auben-weekly-post', async (req: Request, res: Response) => {
+  try {
+    const { dayOfWeek, force, mode, adminPhone } = req.body || {};
+    const result = await generateWeeklyAutoPost({
+      dayOfWeek: typeof dayOfWeek === 'number' ? dayOfWeek : undefined,
+      force: Boolean(force),
+      mode: mode === 'approval' ? 'approval' : 'auto',
+      adminPhone,
+    });
+    res.json({ success: true, data: result });
+  } catch (error: any) {
+    console.error('[Cron] Erreur post hebdo AubenConnect:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 

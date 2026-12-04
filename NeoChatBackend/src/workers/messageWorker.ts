@@ -4,16 +4,19 @@ import { MessageJob } from '../queues/messageQueue';
 import axios from 'axios';
 import dotenv from 'dotenv';
 import prisma from '../config/prisma';
+import { formatWhatsAppMessage } from '../lib/whatsappFormatter';
 
 dotenv.config();
 
 const processMessage = async (job: Job<MessageJob>) => {
-  const { instanceName, recipientPhone, message, userId, mediaUrl, mediaType } = job.data;
+  const { instanceName, recipientPhone, message: rawMessage, userId, mediaUrl, mediaType } = job.data;
+  const message = rawMessage ? formatWhatsAppMessage(rawMessage) : rawMessage;
   
-  // Préserver l'ID de groupe si présent, sinon nettoyer le numéro
-  const cleanedNumber = recipientPhone.includes('@g.us') 
-    ? recipientPhone 
-    : recipientPhone.replace(/[^0-9]/g, '');
+  // Préserver l'ID de groupe (@g.us) ou LID (@lid) si présent, sinon nettoyer le numéro
+  const cleanedNumber =
+    recipientPhone.includes('@g.us') || recipientPhone.includes('@lid')
+      ? recipientPhone
+      : recipientPhone.replace(/[^0-9]/g, '');
 
   console.log(`[Worker] Processing job ${job.id} for instance: ${instanceName}`);
   console.log(`[Worker] Job data:`, { 

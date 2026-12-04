@@ -8,7 +8,8 @@ export async function GET(
 ) {
   const { path: pathArray } = await params;
   const path = pathArray.join('/');
-  const url = `${BACKEND_URL}/${path}`;
+  const search = request.nextUrl.search || '';
+  const url = `${BACKEND_URL}/${path}${search}`;
   
   console.log('[API Proxy GET]', url);
   
@@ -94,7 +95,8 @@ export async function PUT(
 ) {
   const { path: pathArray } = await params;
   const path = pathArray.join('/');
-  const url = `${BACKEND_URL}/${path}`;
+  const search = request.nextUrl.search || '';
+  const url = `${BACKEND_URL}/${path}${search}`;
   
   try {
     const body = await request.json();
@@ -125,7 +127,8 @@ export async function DELETE(
 ) {
   const { path: pathArray } = await params;
   const path = pathArray.join('/');
-  const url = `${BACKEND_URL}/${path}`;
+  const search = request.nextUrl.search || '';
+  const url = `${BACKEND_URL}/${path}${search}`;
   
   try {
     const response = await fetch(url, {
@@ -153,7 +156,8 @@ export async function PATCH(
 ) {
   const { path: pathArray } = await params;
   const path = pathArray.join('/');
-  const url = `${BACKEND_URL}/${path}`;
+  const search = request.nextUrl.search || '';
+  const url = `${BACKEND_URL}/${path}${search}`;
   
   try {
     const body = await request.json();
