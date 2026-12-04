@@ -1179,6 +1179,8 @@ export async function patchCommunityPost(
 
 export async function deleteCommunityPost(id: string) {
   await ensureAubenTables();
+  await prisma.$executeRaw`DELETE FROM auben_community_comments WHERE post_id = ${id}`;
+  await prisma.$executeRaw`DELETE FROM auben_assistant_answers WHERE post_id = ${id}`;
   await prisma.$executeRaw`DELETE FROM auben_community_posts WHERE id = ${id}`;
   await prisma.$executeRaw`DELETE FROM auben_weekly_posts WHERE id = ${id}`;
 }
